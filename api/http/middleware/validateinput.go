@@ -21,7 +21,7 @@ func ValidateInput(next http.Handler) http.Handler {
 		}
 
 		scope := ac.Action.Name()
-		if ge := constraint.Validate(ac, scope); ge != nil {
+		if ge := constraint.Validate(ac.Instance, scope); ge != nil {
 			rw.WriteError(ge)
 			return
 		}
