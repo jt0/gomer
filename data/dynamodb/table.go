@@ -39,8 +39,8 @@ type table struct {
 	index
 	tableName                   *string
 	ddb                         *dynamodb.Client
-	defaultLimit                *int64
-	maxLimit                    *int64
+	defaultPageSize             int
+	maxPageSize                 int
 	defaultConsistencyType      ConsistencyType
 	indexes                     map[string]*index
 	persistableTypes            map[string]*persistableType
@@ -93,8 +93,8 @@ func Store(tableName string, config *Configuration /* resolver data.ItemResolver
 		tableName:                   &tableName,
 		index:                       index{canReadConsistently: true},
 		ddb:                         config.DynamoDb,
-		defaultLimit:                &config.MaxResultsDefault,
-		maxLimit:                    &config.MaxResultsMax,
+		defaultPageSize:             int(config.MaxResultsDefault),
+		maxPageSize:                 int(config.MaxResultsMax),
 		defaultConsistencyType:      config.ConsistencyDefault,
 		indexes:                     make(map[string]*index),
 		persistableTypes:            make(map[string]*persistableType),
@@ -623,7 +623,7 @@ func (t *table) Query(ctx context.Context, q data.Queryable) (ge gomerr.Gomerr) 
 		return ge
 	}
 
-	nt, ge := t.nextTokenizer.Tokenize(ctx, q, output.LastEvaluatedKey)
+	nt, ge := t.nextTokenizer.Tokenize(ctx, input, output.LastEvaluatedKey)
 	if ge != nil {
 		return gomerr.Internal("unable to generate nextToken").Wrap(ge)
 	}
@@ -826,11 +826,6 @@ func (t *table) buildQueryInput(ctx context.Context, q data.Queryable) (*dynamod
 	// 	projectionExpressionPtr = &projectionExpression
 	// }
 
-	exclusiveStartKey, ge := t.nextTokenizer.Untokenize(ctx, q)
-	if ge != nil {
-		return nil, ge
-	}
-
 	input := &dynamodb.QueryInput{
 		TableName:                 t.tableName,
 		IndexName:                 idx.name,
@@ -839,10 +834,13 @@ func (t *table) buildQueryInput(ctx context.Context, q data.Queryable) (*dynamod
 		ExpressionAttributeValues: expressionAttributeValues,
 		KeyConditionExpression:    &keyConditionExpression,
 		FilterExpression:          ptrOrNil(fe),
-		ExclusiveStartKey:         exclusiveStartKey,
 		Limit:                     t.limit(q.MaximumPageSize()),
 		// ProjectionExpression:      projectionExpressionPtr,
 		ScanIndexForward: &ascending,
+	}
+
+	if input.ExclusiveStartKey, ge = t.nextTokenizer.Untokenize(ctx, q.NextPageToken(), input); ge != nil {
+		return nil, ge
 	}
 
 	return input, nil
@@ -868,26 +866,32 @@ func (t *table) filterExpression(q data.Queryable, idx *index, expressionAttribu
 		}
 	}
 
-	return t._filterExpression(qv, idx, expressionAttributeNames, expressionAttributeValues, keyFields)
+	return t._filterExpression(qv, t.persistableTypes[q.TypeName()], idx, expressionAttributeNames, expressionAttributeValues, keyFields)
 }
 
-func (t *table) _filterExpression(qv reflect.Value, idx *index, expressionAttributeNames map[string]string, expressionAttributeValues map[string]types.AttributeValue, keyFields map[string]bool) (string, gomerr.Gomerr) {
+// _filterExpression matches each set field that isn't a key of idx, using the field's stored name. Fields that aren't
+// stored (db.name:"-") are skipped, since no item could match them. A field that is a key of another index is stored
+// only inside that index's key, so it can't be a filter either, and setting one fails the query.
+func (t *table) _filterExpression(qv reflect.Value, pt *persistableType, idx *index, expressionAttributeNames map[string]string, expressionAttributeValues map[string]types.AttributeValue, keyFields map[string]bool) (string, gomerr.Gomerr) {
 	var exp string
 	qt := qv.Type()
 	for i := 0; i < qt.NumField(); i++ {
 		var qfv reflect.Value
 		var sf reflect.StructField
-		if sf = qt.Field(i); !sf.IsExported() || keyFields[sf.Name] || sf.Tag.Get("structs") == "ignore" {
+		if sf = qt.Field(i); !sf.IsExported() || keyFields[sf.Name] || sf.Tag.Get("structs") == "ignore" || pt.dbNames[sf.Name] == "-" {
 			continue
 		} else if qfv = qv.Field(i); qfv.IsZero() {
 			continue
+		} else if pt.keyFields[sf.Name] {
+			return "", gomerr.Configuration("unable to filter on a field stored only in another index's key").
+				AddAttributes("type", pt.name, "field", sf.Name, "index", idx.friendlyName())
 		}
 		if qfv.Kind() == reflect.Pointer {
 			qfv = qfv.Elem()
 		}
 		if qfv.Kind() == reflect.Struct {
 			if sf.Anonymous {
-				subExp, ge := t._filterExpression(qfv, idx, expressionAttributeNames, expressionAttributeValues, keyFields)
+				subExp, ge := t._filterExpression(qfv, pt, idx, expressionAttributeNames, expressionAttributeValues, keyFields)
 				if ge != nil {
 					return "", ge
 				} else if len(subExp) == 0 {
@@ -901,21 +905,25 @@ func (t *table) _filterExpression(qv reflect.Value, idx *index, expressionAttrib
 			}
 			continue
 		}
-		s := fmt.Sprint(qfv.Interface())
-		if len(s) == 0 {
-			continue
-		}
 		if len(exp) > 0 {
 			exp += " AND "
 		}
-		filterAlias := ":f" + strconv.Itoa(i)
-		if s[len(s)-1] == t.queryWildcardChar {
-			s = s[:len(s)-1]
-			exp += "begins_with(" + safeName(sf.Name, expressionAttributeNames) + "," + filterAlias + ")"
-		} else {
-			exp += safeName(sf.Name, expressionAttributeNames) + "=" + filterAlias
+		attributeName := sf.Name
+		if dbName, ok := pt.dbNames[sf.Name]; ok {
+			attributeName = dbName
 		}
-		expressionAttributeValues[filterAlias] = &types.AttributeValueMemberS{Value: s}
+		filterAlias := ":f" + strconv.Itoa(len(expressionAttributeValues)) // unique across embedded structs
+		if s := qfv.String(); qfv.Kind() == reflect.String && s[len(s)-1] == t.queryWildcardChar {
+			exp += "begins_with(" + safeName(attributeName, expressionAttributeNames) + "," + filterAlias + ")"
+			expressionAttributeValues[filterAlias] = &types.AttributeValueMemberS{Value: s[:len(s)-1]}
+			continue
+		}
+		av, err := attributevalue.Marshal(qfv.Interface()) // as put stores it
+		if err != nil {
+			return "", gomerr.Marshal(sf.Name, qfv.Interface()).Wrap(err)
+		}
+		exp += safeName(attributeName, expressionAttributeNames) + "=" + filterAlias
+		expressionAttributeValues[filterAlias] = av
 	}
 	return exp, nil
 }
@@ -950,28 +958,40 @@ func (t *table) consistencyType(p data.Persistable) ConsistencyType {
 	return t.defaultConsistencyType
 }
 
-func (t *table) limit(maximumPageSize int) *int32 {
-	if maximumPageSize > 0 && t.maxLimit != nil {
-		mps32 := int32(maximumPageSize)
-		maxLimit32 := int32(*t.maxLimit)
-		if mps32 <= maxLimit32 {
-			return &mps32
-		}
-		return &maxLimit32
-	} else if t.defaultLimit != nil {
-		return new(int32(*t.defaultLimit))
+func (t *table) limit(requested int) *int32 {
+	if pageSize := t.PageSize(requested); pageSize > 0 {
+		return new(int32(pageSize))
 	}
 	return nil
 }
 
+// PageSize resolves the number of items a query returns per page: the requested size when positive, otherwise the
+// configured default, and never more than the configured maximum. Zero means the store sets no limit.
+func (t *table) PageSize(requested int) int {
+	pageSize := requested
+	if pageSize <= 0 {
+		pageSize = t.defaultPageSize
+	}
+	if t.maxPageSize > 0 && pageSize > t.maxPageSize {
+		return t.maxPageSize
+	}
+	return pageSize
+}
+
+// safeName returns attributeName, or an alias for it when DynamoDB requires one: for a reserved word, or a name that
+// starts with a digit or holds anything other than letters, digits, and underscores.
 func safeName(attributeName string, expressionAttributeNames map[string]string) string {
 	// TODO: calculate once and store in persistableType
-	if reservedWords[strings.ToUpper(attributeName)] || strings.ContainsAny(attributeName, ". ") || attributeName[0] >= '0' || attributeName[0] <= '9' {
+	if reservedWords[strings.ToUpper(attributeName)] || strings.ContainsFunc(attributeName, notNameChar) || attributeName[0] >= '0' && attributeName[0] <= '9' {
 		replacement := "#a" + strconv.Itoa(len(expressionAttributeNames))
 		expressionAttributeNames[replacement] = attributeName
 		return replacement
 	}
 	return attributeName
+}
+
+func notNameChar(c rune) bool {
+	return !(c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9')
 }
 
 var (

@@ -26,17 +26,18 @@ type paginationContext struct {
 	moreAvailable bool
 }
 
-// newPaginationContext creates a pagination context from parent Queryable and nested infos.
-func newPaginationContext(parentType string, parentQ data.Queryable, nested []nestedQueryableInfo) *paginationContext {
+// newPaginationContext creates a pagination context from parent Queryable and nested infos, with each page size
+// resolved by the store.
+func (t *table) newPaginationContext(parentType string, parentQ data.Queryable, nested []nestedQueryableInfo) *paginationContext {
 	pc := &paginationContext{
 		parentType:  parentType,
-		parentMax:   parentQ.MaximumPageSize(),
+		parentMax:   t.PageSize(parentQ.MaximumPageSize()),
 		nestedMax:   make(map[string]int),
 		nestedCount: make(map[string]int),
 	}
 
 	for _, n := range nested {
-		pc.nestedMax[n.queryable.TypeName()] = n.queryable.MaximumPageSize()
+		pc.nestedMax[n.queryable.TypeName()] = t.PageSize(n.queryable.MaximumPageSize())
 		pc.nestedCount[n.queryable.TypeName()] = 0
 	}
 
@@ -114,7 +115,7 @@ func (t *table) queryWithNested(ctx context.Context, q data.Queryable, nested []
 	}
 
 	// Route items to correct Queryables
-	return t.routeQueryResults(ctx, q, nested, idx, output)
+	return t.routeQueryResults(ctx, q, nested, idx, input, output)
 }
 
 // queryWithNestedFallback executes separate queries when no shared index exists.
@@ -150,7 +151,7 @@ func (t *table) querySingleType(ctx context.Context, q data.Queryable) gomerr.Go
 		return ge
 	}
 
-	nt, ge := t.nextTokenizer.Tokenize(ctx, q, output.LastEvaluatedKey)
+	nt, ge := t.nextTokenizer.Tokenize(ctx, input, output.LastEvaluatedKey)
 	if ge != nil {
 		return gomerr.Internal("unable to generate nextToken").Wrap(ge)
 	}
@@ -210,13 +211,8 @@ func (t *table) buildMultiTypeQueryInput(ctx context.Context, q data.Queryable, 
 		expressionAttributeNames = nil
 	}
 
-	exclusiveStartKey, ge := t.nextTokenizer.Untokenize(ctx, q)
-	if ge != nil {
-		return nil, ge
-	}
-
 	// Calculate combined limit based on parent and nested maximums
-	pc := newPaginationContext(q.TypeName(), q, nested)
+	pc := t.newPaginationContext(q.TypeName(), q, nested)
 	limit := pc.combinedLimit()
 
 	input := &dynamodb.QueryInput{
@@ -226,9 +222,13 @@ func (t *table) buildMultiTypeQueryInput(ctx context.Context, q data.Queryable, 
 		ExpressionAttributeNames:  expressionAttributeNames,
 		ExpressionAttributeValues: expressionAttributeValues,
 		KeyConditionExpression:    &keyConditionExpression,
-		ExclusiveStartKey:         exclusiveStartKey,
 		Limit:                     &limit,
 		ScanIndexForward:          &ascending,
+	}
+
+	var ge gomerr.Gomerr
+	if input.ExclusiveStartKey, ge = t.nextTokenizer.Untokenize(ctx, q.NextPageToken(), input); ge != nil {
+		return nil, ge
 	}
 
 	return input, nil
@@ -236,14 +236,14 @@ func (t *table) buildMultiTypeQueryInput(ctx context.Context, q data.Queryable, 
 
 // routeQueryResults routes query results to the parent Queryable and nested Queryables.
 // Uses type discrimination to determine which items belong to which Queryable.
-func (t *table) routeQueryResults(ctx context.Context, q data.Queryable, nested []nestedQueryableInfo, idx *index, output *dynamodb.QueryOutput) gomerr.Gomerr {
+func (t *table) routeQueryResults(ctx context.Context, q data.Queryable, nested []nestedQueryableInfo, idx *index, input *dynamodb.QueryInput, output *dynamodb.QueryOutput) gomerr.Gomerr {
 	// Build type discriminator if not already built
 	if t.typeDiscriminator == nil {
 		t.typeDiscriminator = t.buildTypeDiscriminator()
 	}
 
 	// Create pagination context
-	pc := newPaginationContext(q.TypeName(), q, nested)
+	pc := t.newPaginationContext(q.TypeName(), q, nested)
 
 	// Prepare item slices for each Queryable
 	parentItems := make([]any, 0)
@@ -313,7 +313,7 @@ func (t *table) routeQueryResults(ctx context.Context, q data.Queryable, nested 
 	}
 
 	// Handle pagination token
-	nt, ge := t.nextTokenizer.Tokenize(ctx, q, output.LastEvaluatedKey)
+	nt, ge := t.nextTokenizer.Tokenize(ctx, input, output.LastEvaluatedKey)
 	if ge != nil {
 		return gomerr.Internal("unable to generate nextToken").Wrap(ge)
 	}

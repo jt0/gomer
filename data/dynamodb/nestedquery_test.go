@@ -40,6 +40,9 @@ func (m *mockPermissionQueryableNQ) ItemTemplate() any { return m }
 
 // Tests
 
+// unconfigured is a table with no page size default or maximum, so it resolves each requested size as is.
+var unconfigured = &table{}
+
 func TestPaginationContext_CombinedLimit(t *testing.T) {
 	child := &mockChildQueryableNQ{}
 	child.SetMaximumPageSize(5)
@@ -53,7 +56,7 @@ func TestPaginationContext_CombinedLimit(t *testing.T) {
 	parent := &mockParentQueryable{}
 	parent.SetMaximumPageSize(10)
 
-	pc := newPaginationContext("Extension", parent, nested)
+	pc := unconfigured.newPaginationContext("Extension", parent, nested)
 
 	// Expected: (10 + 5) * 2 = 30
 	expected := int32(30)
@@ -66,7 +69,7 @@ func TestPaginationContext_TryInclude_ParentType(t *testing.T) {
 	parent := &mockParentQueryable{}
 	parent.SetMaximumPageSize(3)
 
-	pc := newPaginationContext("Extension", parent, nil)
+	pc := unconfigured.newPaginationContext("Extension", parent, nil)
 
 	// Should include first 3
 	if !pc.tryInclude("Extension") {
@@ -98,7 +101,7 @@ func TestPaginationContext_TryInclude_NestedType(t *testing.T) {
 	parent := &mockParentQueryable{}
 	parent.SetMaximumPageSize(10)
 
-	pc := newPaginationContext("Extension", parent, nested)
+	pc := unconfigured.newPaginationContext("Extension", parent, nested)
 
 	// Should include first 2 children
 	if !pc.tryInclude("ExtensionVersion") {
@@ -123,7 +126,7 @@ func TestPaginationContext_TryInclude_UnknownType(t *testing.T) {
 	parent := &mockParentQueryable{}
 	parent.SetMaximumPageSize(10)
 
-	pc := newPaginationContext("Extension", parent, nil)
+	pc := unconfigured.newPaginationContext("Extension", parent, nil)
 
 	// Unknown types should be included (no limit)
 	if !pc.tryInclude("UnknownType") {
@@ -164,7 +167,7 @@ func TestIntegration_ExtensionVersionScenario(t *testing.T) {
 		}
 
 		// Step 2: Pagination context
-		pc := newPaginationContext(parent.TypeName(), parent, nested)
+		pc := unconfigured.newPaginationContext(parent.TypeName(), parent, nested)
 
 		// Verify combined limit includes both types
 		// (10 parents + 5 children) * 2 = 30
@@ -187,7 +190,7 @@ func TestIntegration_ExtensionVersionScenario(t *testing.T) {
 		parent := &mockParentQueryable{}
 		parent.SetMaximumPageSize(2)
 
-		pc := newPaginationContext("Extension", parent, nested)
+		pc := unconfigured.newPaginationContext("Extension", parent, nested)
 
 		// Simulate mixed result set from DynamoDB
 		// E.g., DDB returns: Ext1, ExtVer1, ExtVer2, Ext2, ExtVer3, ExtVer4, ExtVer5
@@ -246,7 +249,7 @@ func TestIntegration_ExtensionVersionScenario(t *testing.T) {
 		parent := &mockParentQueryable{}
 		parent.SetMaximumPageSize(3)
 
-		pc := newPaginationContext("Extension", parent, nested)
+		pc := unconfigured.newPaginationContext("Extension", parent, nested)
 
 		// Combined limit: (3 + 5 + 10) * 2 = 36
 		expectedLimit := int32(36)
@@ -1419,7 +1422,7 @@ func TestPaginationContext_ZeroLimits(t *testing.T) {
 	parent := &mockParentQueryable{}
 	parent.SetMaximumPageSize(0) // Zero limit
 
-	pc := newPaginationContext("Extension", parent, nil)
+	pc := unconfigured.newPaginationContext("Extension", parent, nil)
 
 	// Should handle zero limit
 	if pc.combinedLimit() != 0 {
@@ -1445,7 +1448,7 @@ func TestPaginationContext_LargeNumberOfNestedTypes(t *testing.T) {
 		nested[i] = nestedQueryableInfo{queryable: child}
 	}
 
-	pc := newPaginationContext("Extension", parent, nested)
+	pc := unconfigured.newPaginationContext("Extension", parent, nested)
 
 	// All 5 nested queryables have same TypeName ("ExtensionVersion")
 	// So nestedMax will have one entry for ExtensionVersion = 5 (last one wins)

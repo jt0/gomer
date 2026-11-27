@@ -1,8 +1,10 @@
-package dynamodb_test
+package dynamodb
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -12,8 +14,8 @@ import (
 
 	"github.com/jt0/gomer/_test/assert"
 	"github.com/jt0/gomer/data"
-	ddb "github.com/jt0/gomer/data/dynamodb"
 	ddbtest "github.com/jt0/gomer/data/dynamodb/_test"
+	"github.com/jt0/gomer/gomerr"
 )
 
 const crudTestTableName = "gomer_crud_test"
@@ -56,11 +58,11 @@ func setupCrudStore(t *testing.T, persistables ...data.Persistable) (data.Store,
 
 	tableDef.Create(client)
 
-	store, ge := ddb.Store(crudTestTableName, &ddb.Configuration{
+	store, ge := Store(crudTestTableName, &Configuration{
 		DynamoDb:                    client,
 		MaxResultsDefault:           100,
 		MaxResultsMax:               1000,
-		ConsistencyDefault:          ddb.Preferred,
+		ConsistencyDefault:          Preferred,
 		FailDeleteIfNotPresent:      false,
 		ValidateKeyFieldConsistency: false,
 	})
@@ -1211,7 +1213,7 @@ func TestStores(t *testing.T) {
 	defer deleteCrudTable(t, client)
 
 	// After creating a store, it should appear in Stores()
-	stores := ddb.Stores()
+	stores := Stores()
 
 	if stores == nil {
 		t.Fatal("Stores() returned nil")
@@ -1235,7 +1237,7 @@ func TestStores_MultipleStores(t *testing.T) {
 	defer deleteCrudTable(t, client1)
 
 	// Get the stores map
-	stores := ddb.Stores()
+	stores := Stores()
 
 	// Verify stores is not nil and contains our store
 	if stores == nil {
@@ -1255,7 +1257,7 @@ func TestStores_MultipleStores(t *testing.T) {
 
 // TestStores_ReturnsNonNilMap tests that Stores() always returns a non-nil map
 func TestStores_ReturnsNonNilMap(t *testing.T) {
-	stores := ddb.Stores()
+	stores := Stores()
 	if stores == nil {
 		t.Fatal("Stores() should never return nil")
 	}
@@ -1328,11 +1330,11 @@ func TestDelete_FailDeleteIfNotPresent(t *testing.T) {
 	tableDef.Create(client)
 	defer ddbtest.DeleteTable(client, deleteTable)
 
-	store, ge := ddb.Store(deleteTable, &ddb.Configuration{
+	store, ge := Store(deleteTable, &Configuration{
 		DynamoDb:               client,
 		MaxResultsDefault:      100,
 		MaxResultsMax:          1000,
-		ConsistencyDefault:     ddb.Preferred,
+		ConsistencyDefault:     Preferred,
 		FailDeleteIfNotPresent: true, // Key configuration for this test
 	})
 	assert.Success(t, ge)
@@ -1461,5 +1463,110 @@ func TestQuery_NoMatchingIndex(t *testing.T) {
 	ge := store.Query(context.Background(), q)
 	if ge == nil {
 		t.Error("Expected error when querying with incomplete index key")
+	}
+}
+
+func TestQuery_Filter(t *testing.T) {
+	store, client := setupCrudStore(t, &ddbtest.Widget{})
+	defer deleteCrudTable(t, client)
+
+	for _, w := range []*ddbtest.Widget{
+		{TenantId: "T1", Id: "w1", Color: "red", Count: 1, WidgetExtras: ddbtest.WidgetExtras{Label: "a"}},
+		{TenantId: "T1", Id: "w2", Color: "blue", Count: 2, WidgetExtras: ddbtest.WidgetExtras{Label: "b"}},
+		{TenantId: "T1", Id: "w3", Color: "red", Count: 2, WidgetExtras: ddbtest.WidgetExtras{Label: "c"}},
+	} {
+		assert.Success(t, store.Create(context.Background(), w))
+	}
+
+	tests := []struct {
+		name string
+		q    *ddbtest.Widgets
+		want []string
+	}{
+		{"unstored field is not a filter", &ddbtest.Widgets{TenantId: "T1", Hint: "x"}, []string{"w1", "w2", "w3"}},
+		{"renamed field filters by stored name", &ddbtest.Widgets{TenantId: "T1", Color: "red"}, []string{"w1", "w3"}},
+		{"number filters as a number", &ddbtest.Widgets{TenantId: "T1", Count: 2}, []string{"w2", "w3"}},
+		{"outer and embedded fields both filter", &ddbtest.Widgets{TenantId: "T1", Color: "red", WidgetExtras: ddbtest.WidgetExtras{Label: "c"}}, []string{"w3"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if ge := store.Query(context.Background(), tt.q); ge != nil {
+				t.Fatalf("Query() = %v, want nil", ge)
+			}
+			var got []string
+			for _, item := range tt.q.Results() {
+				got = append(got, item.(*ddbtest.Widget).Id)
+			}
+			if !slices.Equal(got, tt.want) {
+				t.Errorf("Query() ids = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func Test_safeName(t *testing.T) {
+	tests := []struct {
+		name      string
+		attribute string
+		wantAlias bool
+	}{
+		{"plain", "Color", false},
+		{"underscore and digits", "GSI_1_PK", false},
+		{"reserved word", "Status", true},
+		{"leading digit", "1star", true},
+		{"hyphen", "paint-color", true},
+		{"dot", "Safety.Warning", true},
+		{"space", "two words", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			names := map[string]string{}
+			got := safeName(tt.attribute, names)
+			if gotAlias := got != tt.attribute; gotAlias != tt.wantAlias {
+				t.Errorf("safeName(%q) = %q, want alias %v", tt.attribute, got, tt.wantAlias)
+			} else if gotAlias && names[got] != tt.attribute {
+				t.Errorf("safeName(%q) names[%q] = %q, want %q", tt.attribute, got, names[got], tt.attribute)
+			}
+		})
+	}
+}
+
+func Test_table_PageSize(t *testing.T) {
+	tests := []struct {
+		name        string
+		defaultSize int
+		maxSize     int
+		requested   int
+		want        int
+	}{
+		{"requested", 20, 100, 5, 5},
+		{"unset takes default", 20, 100, 0, 20},
+		{"negative takes default", 20, 100, -1, 20},
+		{"above maximum takes maximum", 20, 100, 101, 100},
+		{"default above maximum takes maximum", 200, 100, 0, 100},
+		{"no maximum", 20, 0, 500, 500},
+		{"nothing configured", 0, 0, 0, 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tbl := &table{defaultPageSize: tt.defaultSize, maxPageSize: tt.maxSize}
+			if got := tbl.PageSize(tt.requested); got != tt.want {
+				t.Errorf("PageSize(%d) = %d, want %d", tt.requested, got, tt.want)
+			}
+		})
+	}
+}
+
+// TestQuery_FilterOnOtherIndexKey checks that a query fails, rather than matching nothing, when it sets a field that
+// only another index's key stores.
+func TestQuery_FilterOnOtherIndexKey(t *testing.T) {
+	store, client := setupCrudStore(t, &ddbtest.Widget{})
+	defer deleteCrudTable(t, client)
+
+	assert.Success(t, store.Create(context.Background(), &ddbtest.Widget{TenantId: "T1", Id: "w1", Shelf: "s1"}))
+
+	ge := store.Query(context.Background(), &ddbtest.Widgets{TenantId: "T1", Shelf: "s1"})
+	if _, ok := errors.AsType[*gomerr.ConfigurationError](ge); !ok {
+		t.Errorf("Query() = %v, want a ConfigurationError", ge)
 	}
 }

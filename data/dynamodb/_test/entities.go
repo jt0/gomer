@@ -247,3 +247,37 @@ type TimeSeriesEvents struct {
 
 func (q *TimeSeriesEvents) TypeName() string  { return "TimeSeriesEvent" }
 func (q *TimeSeriesEvents) ItemTemplate() any { return q }
+
+// Widget - demonstrates filtering on non-key fields: one stored under another name, one not stored, one that isn't a
+// string, and one in an embedded struct at the same field index as an outer field. Shelf is a key of gsi_1 only.
+type Widget struct {
+	TenantId string `db.keys:"pk.0"`
+	Id       string `db.keys:"pk.1='WIDGET',sk"`
+	Shelf    string `db.keys:"gsi_1:pk"`
+	Color    string `db.name:"paint-color"`
+	Hint     string `db.name:"-"`
+	Count    int
+	WidgetExtras
+}
+
+type WidgetExtras struct {
+	Shape string
+	Size  string
+	Label string
+}
+
+func (w *Widget) TypeName() string             { return "Widget" }
+func (w *Widget) NewQueryable() data.Queryable { return &Widgets{} }
+
+type Widgets struct {
+	data.BaseQueryable
+	TenantId string
+	Shelf    string
+	Color    string
+	Hint     string
+	Count    int
+	WidgetExtras
+}
+
+func (q *Widgets) TypeName() string  { return "Widget" }
+func (q *Widgets) ItemTemplate() any { return q }

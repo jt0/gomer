@@ -23,12 +23,10 @@ const (
 	// CONTAINS
 )
 
-var MaxResultsDefault = 100
-
 type BaseQueryable struct {
 	results    []any
 	nextToken  *string
-	maxResults *int
+	maxResults int
 }
 
 func (b *BaseQueryable) Results() []any {
@@ -47,13 +45,11 @@ func (b *BaseQueryable) SetNextPageToken(nextToken *string) {
 	b.nextToken = nextToken
 }
 
+// MaximumPageSize returns the requested page size, or zero for the store's default.
 func (b *BaseQueryable) MaximumPageSize() int {
-	if b.maxResults == nil {
-		return MaxResultsDefault
-	}
-	return *b.maxResults
+	return b.maxResults
 }
 
 func (b *BaseQueryable) SetMaximumPageSize(size int) {
-	b.maxResults = &size
+	b.maxResults = size
 }

@@ -2,6 +2,7 @@ package resource
 
 import (
 	"context"
+	"errors"
 
 	"github.com/jt0/gomer/auth"
 	"github.com/jt0/gomer/data"
@@ -56,7 +57,7 @@ func (c *Collection[I]) DoAction(ctx context.Context, action Action[*Collection[
 		}
 		ge = action.Do(ctx, c)
 	}
-	if ge != nil {
+	if ge != nil && !errors.Is(ge, gomerr.NotAnError) { // NotAnError is an empty page no retry filled
 		return nil, action.OnDoFailure(ctx, c, ge)
 	}
 
@@ -111,6 +112,8 @@ func (c *Collection[I]) SetNextPageToken(token *string) {
 	c.NextToken = token
 }
 
+// MaximumPageSize returns the collection's page size, else the proto's, as the store resolves it. A store that doesn't
+// resolve page sizes gets the requested size, where zero means its default.
 func (c *Collection[I]) MaximumPageSize() int {
 	mps := c.MaxResults
 	if mps == 0 {
@@ -118,10 +121,10 @@ func (c *Collection[I]) MaximumPageSize() int {
 			mps = i.MaximumPageSize()
 		}
 	}
-	if mps > 0 && mps <= data.MaxResultsDefault { // TODO: MaxMaxResults
-		return mps
+	if ps, ok := c.registeredType().store.(interface{ PageSize(requested int) int }); ok {
+		return ps.PageSize(mps)
 	}
-	return data.MaxResultsDefault
+	return mps
 }
 
 func (c *Collection[I]) SetMaximumPageSize(pageSize int) {

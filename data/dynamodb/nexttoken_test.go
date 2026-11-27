@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -464,6 +465,12 @@ func TestPagination_LimitConfiguration(t *testing.T) {
 			queryPageSize:     -10,
 			expectedMaxLimit:  50,
 		},
+		{
+			name:              "no maximum configured",
+			maxResultsDefault: 50,
+			queryPageSize:     30,
+			expectedMaxLimit:  30,
+		},
 	}
 
 	for _, tt := range tests {
@@ -815,3 +822,48 @@ func TestPagination_TokenSerialization(t *testing.T) {
 //	// Cleanup
 //	ddbtest.DeleteAllTableData(client, paginationTestTableName)
 //}
+
+// TestPagination_TokenBinding checks that a token continues only the query that issued it, apart from its page size.
+func TestPagination_TokenBinding(t *testing.T) {
+	cipher := createTestCipher(t, []byte("test-key"))
+	store, client := setupPaginationStore(t, cipher, &ddbtest.Widget{})
+	defer deletePaginationTable(t, client)
+
+	for _, tenantId := range []string{"T1", "T2"} {
+		for i := range 5 {
+			w := &ddbtest.Widget{TenantId: tenantId, Id: fmt.Sprintf("w%d", i), Color: "red"}
+			assert.Success(t, store.Create(context.Background(), w))
+		}
+	}
+
+	first := &ddbtest.Widgets{TenantId: "T1"}
+	first.SetMaximumPageSize(2)
+	assert.Success(t, store.Query(context.Background(), first))
+	if first.NextPageToken() == nil {
+		t.Fatal("Query() NextPageToken = nil, want a token")
+	}
+
+	tests := []struct {
+		name      string
+		q         *ddbtest.Widgets
+		pageSize  int
+		wantError bool
+	}{
+		{"same query", &ddbtest.Widgets{TenantId: "T1"}, 2, false},
+		{"different page size", &ddbtest.Widgets{TenantId: "T1"}, 3, false},
+		{"different partition", &ddbtest.Widgets{TenantId: "T2"}, 2, true},
+		{"added filter", &ddbtest.Widgets{TenantId: "T1", Color: "red"}, 2, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.q.SetMaximumPageSize(tt.pageSize)
+			tt.q.SetNextPageToken(first.NextPageToken())
+			ge := store.Query(context.Background(), tt.q)
+			if !tt.wantError {
+				assert.Success(t, ge)
+			} else if bve, ok := errors.AsType[*gomerr.BadValueError](ge); !ok || bve.Type != gomerr.MalformedValueType {
+				t.Errorf("Query() = %v, want a %s BadValueError", ge, gomerr.MalformedValueType)
+			}
+		})
+	}
+}
