@@ -4,6 +4,8 @@ import (
 	"net"
 	"net/http"
 	"strings"
+
+	api "github.com/jt0/gomer/api/http"
 )
 
 func ValidateHost(addr string) func(http.Handler) http.Handler {
@@ -13,10 +15,12 @@ func ValidateHost(addr string) func(http.Handler) http.Handler {
 		}
 
 		valid := validHosts(addr)
-
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			rw, flush := api.AsResponseWriter(&w)
+			defer flush()
+
 			if !valid[hostFrom(r.Host)] {
-				http.Error(w, "unrecognized host", http.StatusBadRequest)
+				rw.WriteError(api.UnknownHost(r.Host))
 				return
 			}
 			next.ServeHTTP(w, r)
@@ -24,26 +28,25 @@ func ValidateHost(addr string) func(http.Handler) http.Handler {
 	}
 }
 
+func validHosts(addr string) map[string]bool {
+	host := hostFrom(addr)
+	valid := map[string]bool{host: true}
+	if host == "*" || host == "" || host == "localhost" || net.ParseIP(host).IsLoopback() {
+		delete(valid, "") // empty host is wildcard bind: loopback names only
+		valid["localhost"], valid["127.0.0.1"], valid["::1"] = true, true, true
+	}
+	return valid
+}
+
 func hostFrom(hostPort string) string {
 	host, _, err := net.SplitHostPort(hostPort)
 	if err != nil {
-		// SplitHostPort returns an error if there is no port. Fall back to the raw
-		// host string (trimmed of whitespace).
-		host = strings.TrimSpace(hostPort)
+		host = strings.TrimSpace(hostPort) // no port
 	}
-	return strings.ToLower(host) // normalize
-}
 
-func validHosts(addr string) map[string]bool {
-	if lenAddr := len(addr); addr[0] == '*' || (lenAddr >= len("localhost") && addr[0:lenAddr] == "localhost") {
-		return map[string]bool{
-			"localhost": true,
-			"127.0.0.1": true,
-			"[::1]":     true, // IPv6 loopback
-			"::1":       true, // net.SplitHostPort may strip brackets depending on input
-		}
+	if len(host) > 1 && host[0] == '[' && host[len(host)-1] == ']' {
+		host = host[1 : len(host)-1]
 	}
-	return map[string]bool{
-		hostFrom(addr): true,
-	}
+
+	return strings.ToLower(host)
 }
