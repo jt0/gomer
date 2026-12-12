@@ -18,8 +18,9 @@ type mockParentQueryable struct {
 	Children    *mockChildQueryableNQ // Nested Queryable
 }
 
-func (m *mockParentQueryable) TypeName() string  { return "Extension" }
-func (m *mockParentQueryable) ItemTemplate() any { return m }
+func (m *mockParentQueryable) TypeName() string      { return "Extension" }
+func (m *mockParentQueryable) ItemTemplate() any     { return m }
+func (m *mockParentQueryable) New() data.Persistable { panic("no test decodes an item") }
 
 type mockChildQueryableNQ struct {
 	data.BaseQueryable
@@ -28,15 +29,17 @@ type mockChildQueryableNQ struct {
 	Version     string
 }
 
-func (m *mockChildQueryableNQ) TypeName() string  { return "ExtensionVersion" }
-func (m *mockChildQueryableNQ) ItemTemplate() any { return m }
+func (m *mockChildQueryableNQ) TypeName() string      { return "ExtensionVersion" }
+func (m *mockChildQueryableNQ) ItemTemplate() any     { return m }
+func (m *mockChildQueryableNQ) New() data.Persistable { panic("no test decodes an item") }
 
 type mockPermissionQueryableNQ struct {
 	data.BaseQueryable
 }
 
-func (m *mockPermissionQueryableNQ) TypeName() string  { return "Permission" }
-func (m *mockPermissionQueryableNQ) ItemTemplate() any { return m }
+func (m *mockPermissionQueryableNQ) TypeName() string      { return "Permission" }
+func (m *mockPermissionQueryableNQ) ItemTemplate() any     { return m }
+func (m *mockPermissionQueryableNQ) New() data.Persistable { panic("no test decodes an item") }
 
 // Tests
 
@@ -287,16 +290,18 @@ type mockChildQueryable struct {
 	ParentId string
 }
 
-func (m *mockChildQueryable) TypeName() string  { return "ChildItem" }
-func (m *mockChildQueryable) ItemTemplate() any { return m }
+func (m *mockChildQueryable) TypeName() string      { return "ChildItem" }
+func (m *mockChildQueryable) ItemTemplate() any     { return m }
+func (m *mockChildQueryable) New() data.Persistable { panic("no test decodes an item") }
 
 type mockOtherQueryable struct {
 	data.BaseQueryable
 	OtherId string
 }
 
-func (m *mockOtherQueryable) TypeName() string  { return "OtherItem" }
-func (m *mockOtherQueryable) ItemTemplate() any { return m }
+func (m *mockOtherQueryable) TypeName() string      { return "OtherItem" }
+func (m *mockOtherQueryable) ItemTemplate() any     { return m }
+func (m *mockOtherQueryable) New() data.Persistable { panic("no test decodes an item") }
 
 // Test structs
 

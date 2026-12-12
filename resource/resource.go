@@ -60,6 +60,7 @@ func (b *BaseResource[T]) DoAction(ctx context.Context, action Action[T]) (T, go
 	}
 	if ge != nil {
 		log.Error("exceeded max retry count; validate logic and override if needed", "maxRetries", b.self.MaxActionRetries())
+		return zero, action.OnDoFailure(ctx, b.self, ge)
 	}
 
 	return action.OnDoSuccess(ctx, b.self)

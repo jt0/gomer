@@ -62,6 +62,18 @@ func (b *BaseInstance[I]) TypeName() string {
 	return b.rt.instanceName
 }
 
+// New creates an instance of this type with this instance's subject.
+// Implements data.Persistable.
+func (b *BaseInstance[I]) New() data.Persistable {
+	return b.rt.newInstance(b.sub).(data.Persistable)
+}
+
+// NewQueryable creates a Collection for querying instances of this type.
+// Implements data.Persistable.
+func (b *BaseInstance[I]) NewQueryable() data.Queryable {
+	return b.rt.newCollection(b.rt.newInstance(b.sub)).(data.Queryable)
+}
+
 func (b *BaseInstance[I]) Id() string {
 	instanceId, ge := id(reflect.ValueOf(b.self).Elem())
 	if ge != nil {
@@ -78,12 +90,6 @@ func (b *BaseInstance[I]) Ids() []string {
 		return nil
 	}
 	return instanceIdChain
-}
-
-// NewQueryable creates a Collection for querying instances of this type.
-// Implements data.Persistable.
-func (b *BaseInstance[I]) NewQueryable() data.Queryable {
-	return b.rt.newCollection(b.rt.newInstance(b.sub)).(data.Queryable)
 }
 
 // Instance action hooks - override these in concrete types as needed.

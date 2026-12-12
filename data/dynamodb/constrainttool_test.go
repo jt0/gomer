@@ -27,6 +27,7 @@ type User struct {
 
 func (u *User) TypeName() string             { return "User" }
 func (u *User) NewQueryable() data.Queryable { return &Users{} }
+func (*User) New() data.Persistable          { return new(User) }
 
 type Users struct {
 	data.BaseQueryable
@@ -34,8 +35,9 @@ type Users struct {
 	Email    string
 }
 
-func (q *Users) TypeName() string  { return "User" }
-func (q *Users) ItemTemplate() any { return q }
+func (q *Users) TypeName() string      { return "User" }
+func (q *Users) ItemTemplate() any     { return q }
+func (q *Users) New() data.Persistable { return new(User) }
 
 type Account struct {
 	TenantId string `db.keys:"pk"`
@@ -46,6 +48,7 @@ type Account struct {
 
 func (a *Account) TypeName() string             { return "Account" }
 func (a *Account) NewQueryable() data.Queryable { return &Accounts{} }
+func (*Account) New() data.Persistable          { return new(Account) }
 
 type Accounts struct {
 	data.BaseQueryable
@@ -53,8 +56,9 @@ type Accounts struct {
 	Email    string
 }
 
-func (q *Accounts) TypeName() string  { return "Account" }
-func (q *Accounts) ItemTemplate() any { return q }
+func (q *Accounts) TypeName() string      { return "Account" }
+func (q *Accounts) ItemTemplate() any     { return q }
+func (q *Accounts) New() data.Persistable { return new(Account) }
 
 // Test setup
 

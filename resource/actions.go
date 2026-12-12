@@ -81,7 +81,8 @@ func (*createAction[I]) Retry(ctx context.Context, i I, ge gomerr.Gomerr) gomerr
 func (a *createAction[I]) OnDoSuccess(ctx context.Context, i I) (I, gomerr.Gomerr) {
 	ge := i.PostCreate(ctx)
 	if ge == nil || errors.Is(ge, gomerr.NotAnError) {
-		saveLimiterIfDirty(ctx, a.limiter)
+		limited, _ := any(i).(limit.Limited) // a limiter is set only for a Limited i
+		saveLimiterIfDirty(ctx, a.limiter, limited, increment)
 	}
 	return i, ge
 }
@@ -315,7 +316,8 @@ func (*deleteAction[I]) Retry(ctx context.Context, i I, ge gomerr.Gomerr) gomerr
 func (a *deleteAction[I]) OnDoSuccess(ctx context.Context, i I) (I, gomerr.Gomerr) {
 	ge := i.PostDelete(ctx)
 	if ge == nil || errors.Is(ge, gomerr.NotAnError) {
-		saveLimiterIfDirty(ctx, a.limiter)
+		limited, _ := any(i).(limit.Limited) // a limiter is set only for a Limited i
+		saveLimiterIfDirty(ctx, a.limiter, limited, decrement)
 	}
 	return i, ge
 }

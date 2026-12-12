@@ -158,20 +158,9 @@ func (t *table) querySingleType(ctx context.Context, q data.Queryable) gomerr.Go
 
 	items := make([]any, len(output.Items))
 	for i, item := range output.Items {
-		pt := t.persistableTypes[q.TypeName()]
-
-		var resolvedItem any
-		if resolvedItem, ge = pt.resolver(item); ge != nil {
+		if items[i], ge = t.stored(t.persistableTypes[q.TypeName()], q.New(), item); ge != nil {
 			return ge
 		}
-
-		if p, ok := resolvedItem.(data.Persistable); ok {
-			if ge = pt.populateKeyFieldsFromAttributes(p, item, t.indexes, t.valueSeparatorChar, t.validateKeyFieldConsistency); ge != nil {
-				return ge
-			}
-		}
-
-		items[i] = resolvedItem
 	}
 
 	q.SetResults(items)
@@ -248,8 +237,10 @@ func (t *table) routeQueryResults(ctx context.Context, q data.Queryable, nested 
 	// Prepare item slices for each Queryable
 	parentItems := make([]any, 0)
 	nestedItems := make(map[string][]any)
+	queryables := map[string]data.Queryable{q.TypeName(): q}
 	for _, n := range nested {
 		nestedItems[n.queryable.TypeName()] = make([]any, 0)
+		queryables[n.queryable.TypeName()] = n.queryable
 	}
 
 	// Get index name and SK attribute name for discrimination
@@ -277,22 +268,15 @@ func (t *table) routeQueryResults(ctx context.Context, q data.Queryable, nested 
 			continue
 		}
 
-		// Get persistable type and resolve item
-		pt := t.persistableTypes[typeName]
-		if pt == nil {
+		// Get persistable type and resolve item; no queryable reads an item of another type
+		pt, tq := t.persistableTypes[typeName], queryables[typeName]
+		if pt == nil || tq == nil {
 			continue
 		}
 
-		resolvedItem, ge := pt.resolver(item)
+		resolvedItem, ge := t.stored(pt, tq.New(), item)
 		if ge != nil {
 			return ge
-		}
-
-		// Populate key fields
-		if p, ok := resolvedItem.(data.Persistable); ok {
-			if ge = pt.populateKeyFieldsFromAttributes(p, item, t.indexes, t.valueSeparatorChar, t.validateKeyFieldConsistency); ge != nil {
-				return ge
-			}
 		}
 
 		// Route to correct slice

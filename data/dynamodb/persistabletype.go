@@ -8,7 +8,6 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/aws/aws-sdk-go-v2/feature/dynamodb/attributevalue"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 
 	"github.com/jt0/gomer/data"
@@ -22,7 +21,7 @@ type persistableType struct {
 	dbNames          map[string]string // field name -> storage name
 	keyFields        map[string]bool   // field names that participate in keys (should not be stored as separate attributes)
 	constraintFields map[string]bool   // field names that participate in any constraint (used for update optimization)
-	resolver         ItemResolver
+	versionAttribute string            // the attribute that holds the version; "" when the type isn't versioned
 }
 
 func newPersistableType(table *table, persistableName string, pType reflect.Type) (*persistableType, gomerr.Gomerr) {
@@ -31,33 +30,15 @@ func newPersistableType(table *table, persistableName string, pType reflect.Type
 		dbNames:          make(map[string]string),
 		keyFields:        make(map[string]bool),
 		constraintFields: make(map[string]bool),
-		resolver:         resolver(pType),
 	}
 
 	var eb gomerr.ErrorBatch
 	pt.processFields(pType, "", table, &eb)
+	pt.processOptimisticLock(pType, &eb)
 	if ge := eb.GomerrOrNil(); ge != nil {
 		return nil, gomerr.Configuration("'db' tag errors found for type: " + persistableName).Wrap(ge)
 	}
 	return pt, nil
-}
-
-func resolver(pt reflect.Type) func(any) (any, gomerr.Gomerr) {
-	return func(i any) (any, gomerr.Gomerr) {
-		m, ok := i.(map[string]types.AttributeValue)
-		if !ok {
-			return nil, gomerr.Internal("dynamodb item is not a map[string]types.AttributeValue").AddAttribute("actual", i)
-		}
-
-		resolved := reflect.New(pt).Interface().(data.Persistable)
-
-		err := attributevalue.UnmarshalMap(m, resolved)
-		if err != nil {
-			return nil, gomerr.Unmarshal(resolved.TypeName(), m, resolved).Wrap(err)
-		}
-
-		return resolved, nil
-	}
 }
 
 func (pt *persistableType) processFields(structType reflect.Type, fieldPath string, table *table, eb *gomerr.ErrorBatch) {
@@ -111,6 +92,86 @@ func (pt *persistableType) processConstraintsTag(fieldName string, tag string, e
 			}
 		}
 	}
+}
+
+// defaultVersionAttribute holds a versioned item's version when its type names no other attribute.
+const defaultVersionAttribute = "_olv"
+
+// versionLocker is a persistable whose writes are conditioned on its version, which embedding data.OptimisticLock
+// makes one.
+type versionLocker interface {
+	OptimisticLockVersion() int64
+	SetOptimisticLockVersion(int64)
+}
+
+var lockType = reflect.TypeFor[data.OptimisticLock]()
+
+// processOptimisticLock records whether the type is versioned and, when it is, the attribute that holds its version:
+// the one its OptimisticLockAttribute() names, else defaultVersionAttribute. An embedded data.OptimisticLock must be reached
+// without a pointer, since a zero instance's nil pointer would have nowhere to hold the version.
+func (pt *persistableType) processOptimisticLock(pType reflect.Type, eb *gomerr.ErrorBatch) {
+	zero := reflect.New(pType).Interface()
+	if _, versioned := zero.(versionLocker); !versioned {
+		return
+	}
+	for _, f := range reflect.VisibleFields(pType) {
+		if f.Anonymous && (f.Type == reflect.PointerTo(lockType) || f.Type == lockType && throughPointer(pType, f.Index)) {
+			eb.Capture(gomerr.Configuration("data.OptimisticLock must be embedded by value, not through a pointer").AddAttribute("field", f.Name))
+			return
+		}
+	}
+	attribute := defaultVersionAttribute
+	if named, ok := zero.(interface{ OptimisticLockAttribute() string }); ok {
+		if attribute = named.OptimisticLockAttribute(); attribute == "" {
+			eb.Capture(gomerr.Configuration("OptimisticLockAttribute() names no attribute"))
+			return
+		}
+	}
+	pt.versionAttribute = attribute
+}
+
+func throughPointer(t reflect.Type, fieldIndex []int) bool {
+	for _, i := range fieldIndex[:len(fieldIndex)-1] {
+		if t = t.Field(i).Type; t.Kind() == reflect.Pointer {
+			return true
+		}
+	}
+	return false
+}
+
+// locker is p as a versionLocker, when p's type is versioned. A nil pt is a type that isn't.
+func (pt *persistableType) locker(p data.Persistable) (versionLocker, bool) {
+	if pt == nil || pt.versionAttribute == "" {
+		return nil, false
+	}
+	return p.(versionLocker), true
+}
+
+// setVersion sets p's version from item, the stored item, to 0 when item has none.
+func (pt *persistableType) setVersion(p data.Persistable, item map[string]types.AttributeValue) gomerr.Gomerr {
+	lock, versioned := pt.locker(p)
+	if !versioned {
+		return nil
+	}
+	var version int64
+	if n, ok := item[pt.versionAttribute].(*types.AttributeValueMemberN); ok {
+		var err error
+		if version, err = strconv.ParseInt(n.Value, 10, 64); err != nil {
+			return gomerr.Unmarshal(pt.versionAttribute, n.Value, p).Wrap(err)
+		}
+	}
+	lock.SetOptimisticLockVersion(version)
+	return nil
+}
+
+// versionCondition is the condition that an item's stored version is still read, where 0 is an item without one,
+// with the names and values its expression uses.
+func (pt *persistableType) versionCondition(read int64) (string, map[string]string, map[string]types.AttributeValue) {
+	names := map[string]string{"#olv": pt.versionAttribute}
+	if read == 0 {
+		return "attribute_not_exists(#olv)", names, nil
+	}
+	return "#olv = :olv", names, map[string]types.AttributeValue{":olv": &types.AttributeValueMemberN{Value: strconv.FormatInt(read, 10)}}
 }
 
 var ddbKeyStatementRegexp = regexp.MustCompile(`(!)?([+-])?(?:([\w-.]+):)?(pk|sk)(?:.(\d))?(?:=(_|'\w+'))?`)

@@ -72,6 +72,10 @@ func (c *Collection[I]) TypeName() string {
 	return c.proto.TypeName()
 }
 
+func (c *Collection[I]) New() data.Persistable {
+	return c.proto.New()
+}
+
 func (c *Collection[I]) ItemTemplate() any {
 	return c.proto
 }
@@ -89,13 +93,11 @@ func (c *Collection[I]) Results() []any {
 	return result
 }
 
-// SetResults implements data.Queryable with []any.
+// SetResults implements data.Queryable with []any, each item one the collection's New made.
 func (c *Collection[I]) SetResults(items []any) {
 	c.Items = make([]I, len(items))
 	for i, item := range items {
-		typedItem := item.(I)
-		typedItem.initialize(c.proto.registeredType(), c.proto.Subject())
-		c.Items[i] = typedItem
+		c.Items[i] = item.(I)
 	}
 }
 

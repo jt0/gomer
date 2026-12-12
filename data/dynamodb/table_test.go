@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"reflect"
 	"slices"
 	"testing"
 	"time"
@@ -13,7 +15,9 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 
 	"github.com/jt0/gomer/_test/assert"
+	"github.com/jt0/gomer/constraint"
 	"github.com/jt0/gomer/data"
+	"github.com/jt0/gomer/data/dataerr"
 	ddbtest "github.com/jt0/gomer/data/dynamodb/_test"
 	"github.com/jt0/gomer/gomerr"
 )
@@ -1568,5 +1572,239 @@ func TestQuery_FilterOnOtherIndexKey(t *testing.T) {
 	ge := store.Query(context.Background(), &ddbtest.Widgets{TenantId: "T1", Shelf: "s1"})
 	if _, ok := errors.AsType[*gomerr.ConfigurationError](ge); !ok {
 		t.Errorf("Query() = %v, want a ConfigurationError", ge)
+	}
+}
+
+// selfLocked is versioned by methods of its own rather than an embedded data.OptimisticLock.
+type selfLocked struct{ version int64 }
+
+func (s *selfLocked) OptimisticLockVersion() int64     { return s.version }
+func (s *selfLocked) SetOptimisticLockVersion(v int64) { s.version = v }
+
+type unnamedAttribute struct{ data.OptimisticLock }
+
+func (*unnamedAttribute) OptimisticLockAttribute() string { return "" }
+
+type lockHolder struct{ data.OptimisticLock }
+
+func Test_persistableType_processOptimisticLock(t *testing.T) {
+	tests := []struct {
+		name          string
+		pType         reflect.Type
+		wantAttribute string // "" is unversioned
+		wantErr       bool
+	}{
+		{"embedded", reflect.TypeFor[ddbtest.VersionedEntity](), defaultVersionAttribute, false},
+		{"beside a Version field", reflect.TypeFor[struct {
+			Version string
+			data.OptimisticLock
+		}](), defaultVersionAttribute, false},
+		{"named", reflect.TypeFor[ddbtest.RevisedEntity](), "rev", false},
+		{"its own methods", reflect.TypeFor[selfLocked](), defaultVersionAttribute, false},
+		{"unversioned", reflect.TypeFor[struct{ Version int64 }](), "", false},
+		{"embedded as a pointer", reflect.TypeFor[struct{ *data.OptimisticLock }](), "", true},
+		{"embedded through a pointer", reflect.TypeFor[struct{ *lockHolder }](), "", true},
+		{"names no attribute", reflect.TypeFor[unnamedAttribute](), "", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pt := &persistableType{}
+			var eb gomerr.ErrorBatch
+			pt.processOptimisticLock(tt.pType, &eb)
+			if ge := eb.GomerrOrNil(); pt.versionAttribute != tt.wantAttribute || (ge != nil) != tt.wantErr {
+				t.Errorf("processOptimisticLock(%v) = %q, %v; want %q, an error %v", tt.pType, pt.versionAttribute, ge, tt.wantAttribute, tt.wantErr)
+			}
+		})
+	}
+}
+
+func Test_persistableType_setVersion(t *testing.T) {
+	pt := &persistableType{}
+	var eb gomerr.ErrorBatch
+	pt.processOptimisticLock(reflect.TypeFor[ddbtest.VersionedEntity](), &eb)
+	assert.Success(t, eb.GomerrOrNil())
+
+	tests := []struct {
+		name    string
+		item    map[string]types.AttributeValue
+		want    int64
+		wantErr bool
+	}{
+		{"stored", map[string]types.AttributeValue{defaultVersionAttribute: &types.AttributeValueMemberN{Value: "7"}}, 7, false},
+		{"none stored", map[string]types.AttributeValue{}, 0, false},
+		{"malformed", map[string]types.AttributeValue{defaultVersionAttribute: &types.AttributeValueMemberN{Value: "x"}}, 3, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			v := atVersion(&ddbtest.VersionedEntity{}, 3)
+			ge := pt.setVersion(v, tt.item)
+			if (ge != nil) != tt.wantErr || v.OptimisticLockVersion() != tt.want {
+				t.Errorf("setVersion(%v) = %d, %v; want %d, an error %v", tt.item, v.OptimisticLockVersion(), ge, tt.want, tt.wantErr)
+			}
+		})
+	}
+}
+
+// atVersion is v holding version.
+func atVersion(v *ddbtest.VersionedEntity, version int64) *ddbtest.VersionedEntity {
+	v.SetOptimisticLockVersion(version)
+	return v
+}
+
+// setupVersionedStore is a store holding the versioned test types in a table it empties first and deletes when the
+// test ends.
+func setupVersionedStore(t *testing.T) (data.Store, *dynamodb.Client) {
+	t.Helper()
+	store, client := setupCrudStore(t, new(ddbtest.VersionedEntity), new(ddbtest.RevisedEntity))
+	t.Cleanup(func() { deleteCrudTable(t, client) })
+	cleanCrudTable(t, client)
+	return store, client
+}
+
+// An update is made only over the version it was read at, and a failed one returns the stored item.
+func TestOptimisticLock_Update(t *testing.T) {
+	store, client := setupVersionedStore(t)
+	ctx := context.Background()
+
+	created := &ddbtest.VersionedEntity{Id: "p", Slot: "s", Data: "a"}
+	assert.Success(t, store.Create(ctx, created))
+	assert.Equals(t, int64(1), created.OptimisticLockVersion())
+	item := getRawItem(t, client, "p", "s")
+	if got, want := slices.Sorted(maps.Keys(item)), []string{"Data", "PK", "SK", defaultVersionAttribute}; !slices.Equal(got, want) {
+		t.Errorf("stored attributes = %v, want %v", got, want)
+	} else if n, _ := item[defaultVersionAttribute].(*types.AttributeValueMemberN); n == nil || n.Value != "1" {
+		t.Errorf("stored %s = %v, want 1", defaultVersionAttribute, item[defaultVersionAttribute])
+	}
+
+	read := &ddbtest.VersionedEntity{Id: "p", Slot: "s"}
+	assert.Success(t, store.Read(ctx, read))
+	stale := *read
+	read.Data = "b"
+	assert.Success(t, store.Update(ctx, read, nil))
+	assert.Equals(t, int64(2), read.OptimisticLockVersion())
+
+	stale.Data = "c"
+	ge := store.Update(ctx, &stale, nil)
+	cfe, failed := errors.AsType[*dataerr.ConditionFailedError](ge)
+	if !failed {
+		t.Fatalf("Update() over a moved version = %v, want a condition failure", ge)
+	}
+	stored := atVersion(&ddbtest.VersionedEntity{Id: "p", Slot: "s", Data: "b"}, 2)
+	if !reflect.DeepEqual(cfe.Current, stored) {
+		t.Errorf("Current = %+v, want %+v", cfe.Current, stored)
+	}
+	assert.Equals(t, int64(1), stale.OptimisticLockVersion())
+
+	blind := &ddbtest.VersionedEntity{Id: "p", Slot: "s", Data: "d"}
+	if _, failed = errors.AsType[*dataerr.ConditionFailedError](store.Update(ctx, blind, nil)); !failed {
+		t.Errorf("Update() of an instance that wasn't read, over a stored version, made the write")
+	}
+
+	got := &ddbtest.VersionedEntity{Id: "p", Slot: "s"}
+	assert.Success(t, store.Read(ctx, got))
+	if !reflect.DeepEqual(got, stored) {
+		t.Errorf("stored item = %+v, want %+v", got, stored)
+	}
+
+	q := &ddbtest.VersionedEntities{Id: "p"}
+	assert.Success(t, store.Query(ctx, q))
+	if want := []any{stored}; !reflect.DeepEqual(q.Results(), want) {
+		t.Errorf("Query() = %+v, want %+v", q.Results(), want)
+	}
+}
+
+// A version is stored in, read from, and conditioned on the attribute its type names.
+func TestOptimisticLock_AttributeName(t *testing.T) {
+	store, client := setupVersionedStore(t)
+	ctx := context.Background()
+
+	r := &ddbtest.RevisedEntity{Id: "p", Slot: "s"}
+	assert.Success(t, store.Create(ctx, r))
+	assert.Success(t, store.Update(ctx, r, nil))
+	item := getRawItem(t, client, "p", "s")
+	if got, want := slices.Sorted(maps.Keys(item)), []string{"PK", "SK", "rev"}; !slices.Equal(got, want) {
+		t.Errorf("stored attributes = %v, want %v", got, want)
+	} else if n, _ := item["rev"].(*types.AttributeValueMemberN); n == nil || n.Value != "2" {
+		t.Errorf("stored rev = %v, want 2", item["rev"])
+	}
+
+	read := &ddbtest.RevisedEntity{Id: "p", Slot: "s"}
+	assert.Success(t, store.Read(ctx, read))
+	assert.Equals(t, int64(2), read.OptimisticLockVersion())
+	stale := &ddbtest.RevisedEntity{Id: "p", Slot: "s"}
+	stale.SetOptimisticLockVersion(1)
+	if _, failed := errors.AsType[*dataerr.ConditionFailedError](store.Update(ctx, stale, nil)); !failed {
+		t.Errorf("Update() over a moved version made the write")
+	}
+}
+
+// Create keeps reporting a key collision as one, whatever the version.
+func TestOptimisticLock_CreateCollision(t *testing.T) {
+	store, _ := setupVersionedStore(t)
+	ctx := context.Background()
+	assert.Success(t, store.Create(ctx, &ddbtest.VersionedEntity{Id: "p", Slot: "s"}))
+
+	ge := store.Create(ctx, &ddbtest.VersionedEntity{Id: "p", Slot: "s"})
+	if _, failed := errors.AsType[*dataerr.ConditionFailedError](ge); failed {
+		t.Fatalf("Create() of an existing item = %v, want a key collision", ge)
+	} else if _, collided := errors.AsType[*constraint.NotSatisfiedError](ge); !collided {
+		t.Errorf("Create() of an existing item = %v, want a key collision", ge)
+	}
+}
+
+// An item stored without a version reads as version 0, and its first update stores version 1.
+func TestOptimisticLock_UnversionedItem(t *testing.T) {
+	store, client := setupVersionedStore(t)
+	ctx := context.Background()
+	_, err := client.PutItem(ctx, &dynamodb.PutItemInput{
+		TableName: aws.String(crudTestTableName),
+		Item: map[string]types.AttributeValue{
+			"PK":   &types.AttributeValueMemberS{Value: "p"},
+			"SK":   &types.AttributeValueMemberS{Value: "s"},
+			"Data": &types.AttributeValueMemberS{Value: "a"},
+		},
+	})
+	assert.Success(t, err)
+
+	read := &ddbtest.VersionedEntity{Id: "p", Slot: "s"}
+	assert.Success(t, store.Read(ctx, read))
+	assert.Equals(t, int64(0), read.OptimisticLockVersion())
+	read.Data = "b"
+	assert.Success(t, store.Update(ctx, read, nil))
+	assert.Equals(t, int64(1), read.OptimisticLockVersion())
+}
+
+func TestOptimisticLock_Delete(t *testing.T) {
+	tests := []struct {
+		name        string
+		version     int64 // the deleting instance's version; the stored item is at 2
+		absent      bool  // whether the item is deleted before the test's delete
+		wantFailure bool
+		wantStored  bool
+	}{
+		{"at the stored version", 2, false, false, false},
+		{"over a moved version", 1, false, true, true},
+		{"by keys alone", 0, false, false, false},
+		{"already gone", 2, true, false, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			store, client := setupVersionedStore(t)
+			ctx := context.Background()
+			v := &ddbtest.VersionedEntity{Id: "p", Slot: "s", Data: "a"}
+			assert.Success(t, store.Create(ctx, v))
+			assert.Success(t, store.Update(ctx, v, nil))
+			if tt.absent {
+				assert.Success(t, store.Delete(ctx, &ddbtest.VersionedEntity{Id: "p", Slot: "s"}))
+			}
+
+			ge := store.Delete(ctx, atVersion(&ddbtest.VersionedEntity{Id: "p", Slot: "s"}, tt.version))
+			if _, failed := errors.AsType[*dataerr.ConditionFailedError](ge); failed != tt.wantFailure || !failed && ge != nil {
+				t.Errorf("Delete() at version %d = %v, want a condition failure %v", tt.version, ge, tt.wantFailure)
+			}
+			if stored := verifyEntityExists(t, client, "p", "s"); stored != tt.wantStored {
+				t.Errorf("after Delete(), the item is stored %v, want %v", stored, tt.wantStored)
+			}
+		})
 	}
 }

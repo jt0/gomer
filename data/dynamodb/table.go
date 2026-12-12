@@ -86,9 +86,7 @@ type ConsistencyTyper interface {
 	SetConsistencyType(consistencyType ConsistencyType)
 }
 
-type ItemResolver func(any) (any, gomerr.Gomerr)
-
-func Store(tableName string, config *Configuration /* resolver data.ItemResolver,*/) (store data.Store, ge gomerr.Gomerr) {
+func Store(tableName string, config *Configuration) (store data.Store, ge gomerr.Gomerr) {
 	t := &table{
 		tableName:                   &tableName,
 		index:                       index{canReadConsistently: true},
@@ -324,38 +322,49 @@ func (t *table) put(ctx context.Context, p data.Persistable, validateConstraints
 
 	// TODO: here we could compare the current av map w/ one we stashed into the object somewhere
 
-	var uniqueIdConditionExpression *string
+	input := &dynamodb.PutItemInput{
+		Item:      avm,
+		TableName: t.tableName,
+	}
 	if ensureUniqueId {
 		expression := fmt.Sprintf("attribute_not_exists(%s)", t.pk.name)
 		if t.sk != nil {
 			expression += fmt.Sprintf(" AND attribute_not_exists(%s)", t.sk.name)
 		}
-		uniqueIdConditionExpression = &expression
+		input.ConditionExpression = &expression
 	}
 
-	// TODO:p1 optimistic locking
+	// a versioned item is written as the next version, and an update only over the version p was read at
+	lock, versioned := pt.locker(p)
+	if versioned {
+		avm[pt.versionAttribute] = &types.AttributeValueMemberN{Value: strconv.FormatInt(lock.OptimisticLockVersion()+1, 10)}
+		if !ensureUniqueId {
+			condition, names, values := pt.versionCondition(lock.OptimisticLockVersion())
+			input.ConditionExpression, input.ExpressionAttributeNames, input.ExpressionAttributeValues = &condition, names, values
+			input.ReturnValuesOnConditionCheckFailure = types.ReturnValuesOnConditionCheckFailureAllOld
+		}
+	}
 
 	if log.DebugEnabled() {
 		toLog := append([]any{}, "type", p.TypeName(), "pk", avToStr(avm[t.pk.name]))
 		if t.sk != nil {
 			toLog = append(toLog, "sk", avToStr(avm[t.sk.name]))
 		}
+		if input.ConditionExpression != nil {
+			toLog = append(toLog, "condition", *input.ConditionExpression)
+		}
 		if ensureUniqueId {
-			toLog = append(toLog, "condition", *uniqueIdConditionExpression)
 			log.Debug("[gomer.ddb] create", append(toLog, "table", *t.tableName)...)
 		} else {
 			log.Debug("[gomer.ddb] update", append(toLog, "table", *t.tableName)...)
 		}
 	}
 
-	input := &dynamodb.PutItemInput{
-		Item:                avm,
-		TableName:           t.tableName,
-		ConditionExpression: uniqueIdConditionExpression,
-	}
 	_, err = t.ddb.PutItem(ctx, input) // TODO:p3 look at result data to track capacity or other info?
 	if err != nil {
-		if ge := conditionalCheckFailure(err); ge != nil {
+		if ccf, failed := errors.AsType[*types.ConditionalCheckFailedException](err); failed && versioned && !ensureUniqueId {
+			return t.conditionFailed(pt, p, ccf)
+		} else if ge := conditionalCheckFailure(err); ge != nil {
 			return ge
 		}
 
@@ -371,7 +380,22 @@ func (t *table) put(ctx context.Context, p data.Persistable, validateConstraints
 		return gomerr.Dependency("DynamoDB", input).Wrap(err)
 	}
 
+	if versioned {
+		lock.SetOptimisticLockVersion(lock.OptimisticLockVersion() + 1)
+	}
 	return nil
+}
+
+// conditionFailed is the error for p's write whose condition ccf reports failed, holding the item it returns.
+func (t *table) conditionFailed(pt *persistableType, p data.Persistable, ccf *types.ConditionalCheckFailedException) gomerr.Gomerr {
+	var current data.Persistable
+	if len(ccf.Item) > 0 {
+		var ge gomerr.Gomerr
+		if current, ge = t.stored(pt, p.New(), ccf.Item); ge != nil {
+			return ge
+		}
+	}
+	return dataerr.ConditionFailed(p, current).Wrap(ccf)
 }
 
 func (t *table) Read(ctx context.Context, p data.Persistable) (ge gomerr.Gomerr) {
@@ -454,6 +478,9 @@ func (t *table) queryOne(ctx context.Context, p data.Persistable) gomerr.Gomerr 
 	}
 
 	copyFields(reflect.ValueOf(p).Elem(), reflect.ValueOf(results[0]).Elem())
+	if lock, versioned := pt.locker(p); versioned { // copyFields skips the lock's unexported version
+		lock.SetOptimisticLockVersion(results[0].(versionLocker).OptimisticLockVersion())
+	}
 
 	return nil
 }
@@ -491,17 +518,29 @@ func (t *table) readOne(ctx context.Context, p data.Persistable, key map[string]
 		return dataerr.PersistableNotFound(p)
 	}
 
-	err = attributevalue.UnmarshalMap(output.Item, p)
-	if err != nil {
-		return gomerr.Unmarshal(p.TypeName(), output.Item, p).Wrap(err)
-	}
+	return t.decode(t.persistableTypes[p.TypeName()], p, output.Item)
+}
 
-	// Populate key fields from composite keys
-	pt := t.persistableTypes[p.TypeName()]
-	if ge := pt.populateKeyFieldsFromAttributes(p, output.Item, t.indexes, t.valueSeparatorChar, t.validateKeyFieldConsistency); ge != nil {
+// decode fills p, of pt's type, from item, a stored item.
+func (t *table) decode(pt *persistableType, p data.Persistable, item map[string]types.AttributeValue) gomerr.Gomerr {
+	if err := attributevalue.UnmarshalMap(item, p); err != nil {
+		return gomerr.Unmarshal(pt.name, item, p).Wrap(err)
+	}
+	return t.populateUnstored(pt, p, item)
+}
+
+// stored is p, a new persistable of pt's type, filled from item, a stored item.
+func (t *table) stored(pt *persistableType, p data.Persistable, item map[string]types.AttributeValue) (data.Persistable, gomerr.Gomerr) {
+	return p, t.decode(pt, p, item)
+}
+
+// populateUnstored sets the fields of p that item doesn't hold under their own names: its key fields, from the keys
+// that hold them, and its version.
+func (t *table) populateUnstored(pt *persistableType, p data.Persistable, item map[string]types.AttributeValue) gomerr.Gomerr {
+	if ge := pt.populateKeyFieldsFromAttributes(p, item, t.indexes, t.valueSeparatorChar, t.validateKeyFieldConsistency); ge != nil {
 		return ge
 	}
-	return nil
+	return pt.setVersion(p, item)
 }
 
 var queryableType = reflect.TypeFor[data.Queryable]()
@@ -553,19 +592,29 @@ func (t *table) Delete(ctx context.Context, p data.Persistable) (ge gomerr.Gomer
 		return ge
 	}
 
-	var existenceCheckExpression *string
+	input := &dynamodb.DeleteItemInput{
+		Key:       key,
+		TableName: t.tableName,
+	}
+	var conditions []string
 	if t.failDeleteIfNotPresent {
 		expression := fmt.Sprintf("attribute_exists(%s)", t.pk.name)
 		if t.sk != nil {
 			expression += fmt.Sprintf(" AND attribute_exists(%s)", t.sk.name)
 		}
-		existenceCheckExpression = &expression
+		conditions = append(conditions, expression)
 	}
-
-	input := &dynamodb.DeleteItemInput{
-		Key:                 key,
-		TableName:           t.tableName,
-		ConditionExpression: existenceCheckExpression,
+	pt := t.persistableTypes[p.TypeName()]
+	lock, versioned := pt.locker(p)
+	checkVersion := versioned && lock.OptimisticLockVersion() != 0 // an instance without a version wasn't read, so has none to check
+	if checkVersion {
+		condition, names, values := pt.versionCondition(lock.OptimisticLockVersion())
+		conditions = append(conditions, condition)
+		input.ExpressionAttributeNames, input.ExpressionAttributeValues = names, values
+		input.ReturnValuesOnConditionCheckFailure = types.ReturnValuesOnConditionCheckFailureAllOld
+	}
+	if len(conditions) > 0 {
+		input.ConditionExpression = new(strings.Join(conditions, " AND "))
 	}
 
 	if log.DebugEnabled() {
@@ -580,8 +629,13 @@ func (t *table) Delete(ctx context.Context, p data.Persistable) (ge gomerr.Gomer
 	if err != nil {
 		if _, ok := errors.AsType[*types.ResourceNotFoundException](err); ok {
 			return dataerr.PersistableNotFound(p).Wrap(err)
-		} else if _, ok = errors.AsType[*types.ConditionalCheckFailedException](err); ok {
-			return dataerr.PersistableNotFound(p).Wrap(err)
+		} else if ccf, failed := errors.AsType[*types.ConditionalCheckFailedException](err); failed {
+			if checkVersion && len(ccf.Item) > 0 {
+				return t.conditionFailed(pt, p, ccf)
+			} else if t.failDeleteIfNotPresent {
+				return dataerr.PersistableNotFound(p).Wrap(err)
+			}
+			return nil // the item is already gone, which a delete that doesn't require it to exist accepts
 		}
 
 		if apiErr, ok := errors.AsType[smithy.APIError](err); ok {
@@ -630,22 +684,9 @@ func (t *table) Query(ctx context.Context, q data.Queryable) (ge gomerr.Gomerr) 
 
 	items := make([]any, len(output.Items))
 	for i, item := range output.Items {
-		name := q.TypeName()
-		pt := t.persistableTypes[name]
-
-		var resolvedItem any
-		if resolvedItem, ge = pt.resolver(item); ge != nil {
+		if items[i], ge = t.stored(t.persistableTypes[q.TypeName()], q.New(), item); ge != nil {
 			return ge
 		}
-
-		// Populate key fields from composite keys
-		if p, ok := resolvedItem.(data.Persistable); ok {
-			if ge = pt.populateKeyFieldsFromAttributes(p, item, t.indexes, t.valueSeparatorChar, t.validateKeyFieldConsistency); ge != nil {
-				return ge
-			}
-		}
-
-		items[i] = resolvedItem
 	}
 
 	q.SetResults(items)
@@ -681,19 +722,9 @@ func (t *table) checkFieldTupleUnique(ctx context.Context, p data.Persistable, f
 		// If any results found, uniqueness violated
 		if len(output.Items) > 0 {
 			output.Items = output.Items[:1] // only want the first
-			item := output.Items[0]
-			pt := t.persistableTypes[p.TypeName()]
-
-			var existing any
-			if existing, ge = pt.resolver(item); ge != nil {
+			var existing data.Persistable
+			if existing, ge = t.stored(t.persistableTypes[p.TypeName()], p.New(), output.Items[0]); ge != nil {
 				return ge
-			}
-
-			// Populate key fields from composite keys
-			if pe, ok := existing.(data.Persistable); ok {
-				if ge = pt.populateKeyFieldsFromAttributes(pe, item, t.indexes, t.valueSeparatorChar, t.validateKeyFieldConsistency); ge != nil {
-					return ge
-				}
 			}
 
 			q.SetResults([]any{existing})
